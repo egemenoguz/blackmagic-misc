@@ -1,0 +1,108 @@
+/*
+ * Film Print Emulation DCTL
+ * -------------------------
+ * Bu DCTL, Resolve Color page'de film baskısı benzeri yumuşak bir ton eğrisi,
+ * split-toning ve hafif halation kontrolleri sağlayan parametrik bir dönüşüm uygular.
+ */
+
+DEFINE_UI_PARAMS(FilmPrintParams)
+{
+    ParamGroup group = { "Film Print" };
+
+    float exposure = { "Exposure", 1.0f, 0.5f, 2.0f, 0.01f };
+    float contrast = { "Contrast", 1.0f, 0.5f, 1.5f, 0.01f };
+    float saturation = { "Saturation", 1.0f, 0.0f, 2.0f, 0.01f };
+    float toeStrength = { "Toe Strength", 0.25f, 0.0f, 1.0f, 0.01f };
+    float shoulderStrength = { "Shoulder Strength", 0.6f, 0.0f, 1.0f, 0.01f };
+    float splitBalance = { "Split Balance", 0.0f, -1.0f, 1.0f, 0.01f };
+    float shadowWarmth = { "Shadow Warmth", 0.25f, 0.0f, 1.0f, 0.01f };
+    float highlightCoolness = { "Highlight Coolness", 0.2f, 0.0f, 1.0f, 0.01f };
+    float halationMix = { "Halation Mix", 0.08f, 0.0f, 0.4f, 0.01f };
+}
+
+__DEVICE__ float clamp01(float value)
+{
+    return fmax(0.0f, fmin(1.0f, value));
+}
+
+__DEVICE__ float mixf(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+__DEVICE__ float smoothstepf(float edge0, float edge1, float x)
+{
+    float t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+__DEVICE__ float filmicCurve(float x, float toeStrength, float shoulderStrength)
+{
+    const float A = 0.22f;
+    const float B = 0.30f;
+    const float C = 0.10f + toeStrength * 0.2f;
+    const float D = 0.20f + shoulderStrength * 0.6f;
+    const float E = 0.01f;
+    const float F = 0.30f;
+
+    float y = ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+    float white = ((1.0f * (A * 1.0f + C * B) + D * E) / (1.0f * (A * 1.0f + B) + D * F)) - E / F;
+    return clamp01(y / white);
+}
+
+__KERNEL__ void FilmPrintEmulation(
+    __CONSTANT__ FilmPrintParams *params,
+    __GLOBAL__ float *out,
+    __GLOBAL__ float *in)
+{
+    float r = in[0];
+    float g = in[1];
+    float b = in[2];
+
+    r *= params->exposure;
+    g *= params->exposure;
+    b *= params->exposure;
+
+    float luma = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+    float grey = luma;
+    r = mixf(grey, r, params->contrast);
+    g = mixf(grey, g, params->contrast);
+    b = mixf(grey, b, params->contrast);
+
+    r = filmicCurve(r, params->toeStrength, params->shoulderStrength);
+    g = filmicCurve(g, params->toeStrength, params->shoulderStrength);
+    b = filmicCurve(b, params->toeStrength, params->shoulderStrength);
+
+    float filmLuma = r * 0.2126f + g * 0.7152f + b * 0.0722f;
+    r = mixf(filmLuma, r, params->saturation);
+    g = mixf(filmLuma, g, params->saturation);
+    b = mixf(filmLuma, b, params->saturation);
+
+    float shadowMix = clamp01(1.0f - (filmLuma + params->splitBalance) * 0.9f);
+    float highlightMix = clamp01((filmLuma + params->splitBalance) * 0.9f);
+
+    float warmBoost = params->shadowWarmth * shadowMix * 0.15f;
+    r += warmBoost * 0.6f;
+    g += warmBoost * 0.2f;
+    b -= warmBoost * 0.3f;
+
+    float coolBoost = params->highlightCoolness * highlightMix * 0.15f;
+    r -= coolBoost * 0.2f;
+    g += coolBoost * 0.05f;
+    b += coolBoost * 0.4f;
+
+    float highlightStrength = smoothstepf(0.55f, 1.0f, filmLuma);
+    float halation = params->halationMix * highlightStrength;
+
+    float haloR = r + (g + b) * 0.12f;
+    float haloG = g + r * 0.05f;
+    float haloB = b * (1.0f - 0.25f * halation);
+
+    r = mixf(r, haloR, halation);
+    g = mixf(g, haloG, halation * 0.65f);
+    b = mixf(b, haloB, halation * 0.35f);
+
+    out[0] = clamp01(r);
+    out[1] = clamp01(g);
+    out[2] = clamp01(b);
+}
